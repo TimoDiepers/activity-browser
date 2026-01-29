@@ -5,6 +5,7 @@ from logging import getLogger
 
 import bw2calc as bc
 import bw2data as bd
+import bw_processing as bp
 import numpy as np
 import pandas as pd
 from stats_arrays import MCRandomNumberGenerator
@@ -86,6 +87,8 @@ class MonteCarloLCA(object):
         biosphere: bool = True,
         characterization: bool = True,
         seed_override: Optional[int] = None,
+        extra_data_objs: Optional[list] = None,
+        use_arrays: bool = False,
     ) -> bc.MultiLCA:
         log.info(f"Monte Carlo demands: {demands}")
         log.info(f"Monte Carlo impact categories: {method_config}")
@@ -97,16 +100,21 @@ class MonteCarloLCA(object):
             functional_units=demands,
             method_config=method_config
         )
+        # Append any extra data objects (e.g., presampled parameter datapackages)
+        if extra_data_objs:
+            data_objs.extend(extra_data_objs)
+
         return bc.MultiLCA(
             demands=demands,
             method_config=method_config,
             data_objs=data_objs,
             selective_use={
-                "technosphere_matrix": {"use_distributions": technosphere},
-                "biosphere_matrix": {"use_distributions": biosphere},
+                "technosphere_matrix": {"use_distributions": technosphere, "use_arrays": use_arrays},
+                "biosphere_matrix": {"use_distributions": biosphere, "use_arrays": use_arrays},
                 "characterization_matrix": {"use_distributions": characterization},
             },
             seed_override=seed_override,
+            use_arrays=use_arrays,
         )
 
     # def unify_param_exchanges(self, data: np.ndarray) -> np.ndarray:
@@ -190,7 +198,231 @@ class MonteCarloLCA(object):
         self.include_technosphere = kwargs.get("technosphere", True)
         self.include_biosphere = kwargs.get("biosphere", True)
         self.include_cfs = kwargs.get("cf", True)
-        self.include_parameters = kwargs.get("parameters", True)
+        self.include_parameters = kwargs.get("parameters", False)
+
+        # Initialize parameter manager if needed
+        self.param_manager = None
+        self._param_datapackage = None
+        if self.include_parameters:
+            self.param_manager = MonteCarloParameterManager(seed=self.seed)
+            # Presample all parameter-derived exchange values upfront
+            self._param_datapackage = self._create_parameter_datapackage(iterations)
+
+        self._run_calculation(iterations)
+
+        log.info(
+            f"Monte Carlo LCA: finished {iterations} iterations for {len(self.func_units)} reference flows and "
+            f"{len(self.methods)} methods in {np.round(time() - start, 2)} seconds."
+        )
+
+    def _create_parameter_datapackage(self, iterations: int) -> bp.Datapackage:
+        """Presample parameter values and create a datapackage with exchange amounts.
+
+        This approach is more efficient than modifying the database on each
+        iteration because:
+        1. All parameter sampling happens upfront (one batch of DB writes)
+        2. Exchange amounts are collected and stored in a datapackage
+        3. During MC iterations, values come from array iteration (no DB writes)
+
+        Args:
+            iterations: Number of MC iterations to presample
+
+        Returns:
+            Datapackage with presampled exchange amounts as arrays
+        """
+        from bw2data.parameters import ParameterizedExchange
+        from bw2data.backends import ExchangeDataset
+
+        # Check if there are any parameterized exchanges
+        param_exchanges = list(ParameterizedExchange.select())
+        if not param_exchanges:
+            return bp.create_datapackage(sequential=True)
+
+        # First, build a temporary LCA to get the correct matrix index mappings
+        # This handles functional databases where process exchanges map to products
+        temp_lca = self.construct_lca(
+            demands=self.func_units_multilca,
+            method_config={"impact_categories": self.methods},
+            technosphere=False,
+            biosphere=False,
+            characterization=False,
+        )
+        temp_lca.lci()
+
+        # Save original parameter values for restoration
+        original_values = self.param_manager.get_original_values()
+
+        # Build lookup for exchange info using the LCA's index mappings
+        # We need to find (row_id, col_id) that matches what's in the database datapackage
+        exchange_info = {}
+        for pe in param_exchanges:
+            exc_doc = ExchangeDataset.get_by_id(pe.exchange)
+            input_key = (exc_doc.input_database, exc_doc.input_code)
+            output_key = (exc_doc.output_database, exc_doc.output_code)
+
+            input_act = bd.get_activity(input_key)
+            is_biosphere = exc_doc.data.get("type", "") == "biosphere"
+
+            # Find the correct column ID by checking which activity ID is in the LCA dicts
+            # For functional databases, the output_act might be a process but the matrix
+            # uses the product ID
+            if is_biosphere:
+                # For biosphere: row is the biosphere flow, col is an activity
+                row_id = input_act.id
+                # Find col_id - it should be in activity_dict
+                output_act = bd.get_activity(output_key)
+                if output_act.id in temp_lca.dicts.activity:
+                    col_id = output_act.id
+                else:
+                    # Try to find the product of this process (functional database case)
+                    col_id = self._find_matrix_col_id(output_act, temp_lca.dicts.activity)
+                exchange_info[pe.exchange] = (row_id, col_id, True)
+            else:
+                # For technosphere: both row and col are activities
+                output_act = bd.get_activity(output_key)
+                row_id = input_act.id
+                col_id = output_act.id
+                if col_id not in temp_lca.dicts.activity:
+                    col_id = self._find_matrix_col_id(output_act, temp_lca.dicts.activity)
+                exchange_info[pe.exchange] = (row_id, col_id, False)
+
+        # Collect presampled amounts: {exchange_id: [amounts for each iteration]}
+        exchange_samples: dict[int, list] = {pe.exchange: [] for pe in param_exchanges}
+
+        # Initialize parameter_data for GSA - store sampled values for each parameter
+        # Use composite key (group:name) to avoid collisions between parameters
+        # with the same name in different groups
+        self.parameter_data = {}
+        for param in self.param_manager.parameters:
+            param_key = f"{param.group}:{param.name}"
+            self.parameter_data[param_key] = {
+                "name": param.name,
+                "group": param.group,
+                "values": [],
+                "uncertainty type": param.data.get("uncertainty type", 0),
+                "loc": param.data.get("loc", param.amount),
+                "minimum": param.data.get("minimum"),
+                "maximum": param.data.get("maximum"),
+            }
+
+        try:
+            for iteration in range(iterations):
+                # Sample parameter values
+                iter_seed = self.seed + iteration if self.seed else None
+                sampled_values = self.param_manager.sample_with_scenario_baseline({}, seed=iter_seed)
+
+                # Store sampled values for GSA
+                for param in self.param_manager.parameters:
+                    key = (param.group, param.name)
+                    if key in sampled_values:
+                        param_key = f"{param.group}:{param.name}"
+                        self.parameter_data[param_key]["values"].append(sampled_values[key])
+
+                # Update parameters in database
+                for param in self.param_manager.parameters:
+                    key = (param.group, param.name)
+                    if key in sampled_values:
+                        db_param = param.to_peewee_model()
+                        db_param.amount = sampled_values[key]
+                        db_param.save()
+
+                # Recalculate all parameterized exchanges
+                bd.parameters.recalculate()
+
+                # Read the updated exchange amounts
+                for pe in param_exchanges:
+                    exc_doc = ExchangeDataset.get_by_id(pe.exchange)
+                    amount = exc_doc.data.get("amount", 0.0)
+                    exchange_samples[pe.exchange].append(amount)
+
+        finally:
+            # Restore original parameter values
+            self.param_manager.restore_values(original_values)
+
+        # Build datapackage with presampled arrays
+        dp = bp.create_datapackage(sequential=True)
+
+        # Separate into technosphere and biosphere
+        tech_indices = []
+        tech_data = []
+        bio_indices = []
+        bio_data = []
+
+        for exc_id, amounts in exchange_samples.items():
+            row_id, col_id, is_biosphere = exchange_info[exc_id]
+            if col_id is None:
+                # Skip exchanges we couldn't map
+                log.warning(f"Could not find matrix column for exchange {exc_id}, skipping")
+                continue
+            if is_biosphere:
+                bio_indices.append((row_id, col_id))
+                bio_data.append(amounts)
+            else:
+                tech_indices.append((row_id, col_id))
+                tech_data.append(amounts)
+
+        if tech_indices:
+            indices_array = np.array(tech_indices, dtype=[("row", "<i8"), ("col", "<i8")])
+            data_array = np.array(tech_data, dtype=np.float32)
+            dp.add_persistent_array(
+                matrix="technosphere_matrix",
+                data_array=data_array,
+                indices_array=indices_array,
+                name="parameter_technosphere",
+            )
+
+        if bio_indices:
+            indices_array = np.array(bio_indices, dtype=[("row", "<i8"), ("col", "<i8")])
+            data_array = np.array(bio_data, dtype=np.float32)
+            dp.add_persistent_array(
+                matrix="biosphere_matrix",
+                data_array=data_array,
+                indices_array=indices_array,
+                name="parameter_biosphere",
+            )
+
+        return dp
+
+    def _find_matrix_col_id(self, activity, activity_dict: dict) -> Optional[int]:
+        """Find the matrix column ID for an activity, handling functional databases.
+
+        In functional databases, a process's exchanges may be mapped to its products.
+        This method tries to find the correct ID that's present in the activity_dict.
+
+        Args:
+            activity: The activity whose column ID we need
+            activity_dict: The LCA's activity dictionary mapping IDs to indices
+
+        Returns:
+            The activity ID that appears in activity_dict, or None if not found
+        """
+        # First try the activity itself
+        if activity.id in activity_dict:
+            return activity.id
+
+        # For multifunctional processes, try to find associated products
+        if activity.get("type") == "multifunctional":
+            # Look for products that reference this process
+            for exc in activity.production():
+                prod_key = exc.input
+                try:
+                    prod = bd.get_activity(prod_key)
+                    if prod.id in activity_dict:
+                        return prod.id
+                except Exception:
+                    continue
+
+        return None
+
+    def _run_calculation(self, iterations: int):
+        """Internal method to run the MC iterations."""
+        # Determine if we need arrays for parameter presampling
+        use_arrays = self.include_parameters and self._param_datapackage is not None
+
+        # Build data_objs list with parameter datapackage if needed
+        extra_data_objs = []
+        if use_arrays:
+            extra_data_objs.append(self._param_datapackage)
 
         self.lca = self.construct_lca(
             demands=self.func_units_multilca,
@@ -199,6 +431,8 @@ class MonteCarloLCA(object):
             biosphere=self.include_biosphere,
             characterization=self.include_cfs,
             seed_override=self.seed,
+            extra_data_objs=extra_data_objs,
+            use_arrays=use_arrays,
         )
         self.lca.lci()
         self.lca.lcia()
@@ -213,104 +447,16 @@ class MonteCarloLCA(object):
         self.parameter_exchanges = list()
         self.parameters = list()
 
-        # Prepare GSA parameter schema:
-        if self.include_parameters:
-            raise ValueError("Parameter sampling not currently supported")
-            # self.parameter_data = self.param_rng.extract_active_parameters(self.lca)
-            # # Add a values field to handle all the sampled parameter values.
-            # for k in self.parameter_data:
-            #     self.parameter_data[k]["values"] = []
-
         for iteration in range(iterations):
             next(self.lca)
-            # tech_vector = (
-            #     self.tech_rng.next() if self.include_technosphere else self.tech_rng
-            # )
-            # bio_vector = self.bio_rng.next() if self.include_biosphere else self.bio_rng
-            # if self.include_parameters:
-            #     # Convert the input/output keys into row/col keys, and then match them against
-            #     # the tech_ and bio_params
-            #     data = self.param_rng.next()
-            #     param_exchanges = self.unify_param_exchanges(data)
-
-            #     # Select technosphere subset from param_exchanges.
-            #     subset = param_exchanges[np.isin(param_exchanges["type"], [0, 1])]
-            #     # Create index of where to insert new values from tech_params array.
-            #     idx = np.argwhere(
-            #         np.isin(
-            #             self.lca.tech_params[self.param_cols], subset[self.param_cols]
-            #         )
-            #     ).flatten()
-            #     # Construct unique array of row+col+type combinations
-            #     uniq = np.unique(self.lca.tech_params[idx][self.param_cols])
-            #     # Use the unique array to sort the subset (ensures values
-            #     # are inserted at the correct index)
-            #     sort_idx = np.searchsorted(uniq, subset[self.param_cols])
-            #     # Finally, insert the sorted subset amounts into the tech_vector
-            #     # at the correct indexes.
-            #     tech_vector[idx] = subset[sort_idx]["amount"]
-            #     # Repeat the above, but for the biosphere array.
-            #     subset = param_exchanges[param_exchanges["type"] == 2]
-            #     idx = np.argwhere(
-            #         np.isin(
-            #             self.lca.bio_params[self.param_cols], subset[self.param_cols]
-            #         )
-            #     ).flatten()
-            #     uniq = np.unique(self.lca.bio_params[idx][self.param_cols])
-            #     sort_idx = np.searchsorted(uniq, subset[self.param_cols])
-            #     bio_vector[idx] = subset[sort_idx]["amount"]
-
-            #     # Store parameter data for GSA
-            #     self.parameter_exchanges.append(param_exchanges)
-            #     self.parameters.append(self.param_rng.parameters.to_gsa())
-            #     # Extract sampled values for parameters, store.
-            #     self.param_rng.retrieve_sampled_values(self.parameter_data)
-
-            # self.lca.rebuild_technosphere_matrix(tech_vector)
-            # self.lca.rebuild_biosphere_matrix(bio_vector)
 
             # store matrices for GSA
             self.A_matrices.append(self.lca.technosphere_matrix)
             self.B_matrices.append(self.lca.biosphere_matrix)
 
-            # if not hasattr(self.lca, "demand_array"):
-            #     self.lca.build_demand_array()
-            # self.lca.lci_calculation()
-
-            # pre-calculating CF vectors enables the use of the SAME CF vector for each FU in a given run
-            # cf_vectors = {}
-            # for m in self.methods:
-            #     cf_vectors[m] = (
-            #         self.cf_rngs[m].next() if self.include_cfs else self.cf_rngs[m]
-            #     )
-            #     # store CFs for GSA (in a list defaultdict)
-            #     self.CF_dict[m].append(cf_vectors[m])
-
-            # iterate over FUs
-            # for row, func_unit in self.rev_fu_index.items():
-            #     self.lca.redo_lci(func_unit)  # lca calculation
-
-            #     # iterate over methods
-            #     for col, m in self.rev_method_index.items():
-            #         self.lca.switch_method(m)
-            #         self.lca.rebuild_characterization_matrix(cf_vectors[m])
-            #         self.lca.lcia_calculation()
-            #         self.results[iteration, row, col] = self.lca.score
-
             for row, func_unit in self.func_units_multilca.items():
-                # self.lca.redo_lci(func_unit)  # lca calculation
-
-                # iterate over methods
                 for col, m in enumerate(self.methods):
-                    # self.lca.switch_method(m)
-                    # self.lca.rebuild_characterization_matrix(cf_vectors[m])
-                    # self.lca.lcia_calculation()
                     self.results[iteration, int(row), col] = self.lca.scores[(m, row)]
-
-        log.info(
-            f"Monte Carlo LCA: finished {iterations} iterations for {len(self.func_units)} reference flows and "
-            f"{len(self.methods)} methods in {np.round(time() - start, 2)} seconds."
-        )
 
     @property
     def func_units_dict(self) -> dict:

@@ -229,7 +229,10 @@ def get_parameters_DF(mc):
     """Product to make parameters dataframe"""
     if bool(mc.parameter_data):  # returns False if dict is empty
         dfp = pd.DataFrame(mc.parameter_data).T
-        dfp["GSA name"] = "P: " + dfp["name"]
+        # Include group in GSA name to distinguish parameters with same name in different groups
+        dfp["GSA name"] = "P: " + dfp["group"] + ":" + dfp["name"]
+        # Add pedigree column (empty for parameters, but expected by GSA join)
+        dfp["pedigree"] = None
         log.info(f"PARAMETERS: {len(dfp)}")
         return dfp
     else:
@@ -312,6 +315,7 @@ class GlobalSensitivityAnalysis(object):
         method_number=0,
         cutoff_technosphere=0.01,
         cutoff_biosphere=0.01,
+        include_parameters_as_variables=True,
     ):
         """Perform GSA for specific reference flow and impact category."""
         start = time()
@@ -377,13 +381,20 @@ class GlobalSensitivityAnalysis(object):
             if not self.dfcf.empty:
                 dfs.append(self.dfcf)
 
-        # parameters
-        # todo: if parameters, include df, but remove exchanges from T and B (skipped for now)
-        self.dfp = get_parameters_DF(self.mc)  # Empty df if no parameters
-        if not self.dfp.empty:
-            dfs.append(self.dfp)
+        # parameters - only include if option is enabled
+        if include_parameters_as_variables:
+            self.dfp = get_parameters_DF(self.mc)
+            if not self.dfp.empty:
+                dfs.append(self.dfp)
+        else:
+            self.dfp = pd.DataFrame()
 
         # Join dataframes to get metadata
+        if not dfs:
+            log.warning("No variables to analyze (no uncertainty sources found)")
+            self.metadata = pd.DataFrame()
+            self.df_final = None
+            return
         self.metadata = pd.concat(dfs, axis=0, ignore_index=True, sort=False)
         self.metadata.set_index("GSA name", inplace=True)
 
@@ -402,7 +413,7 @@ class GlobalSensitivityAnalysis(object):
         if self.mc.include_cfs and not self.dfcf.empty:
             self.Xc = get_X_CF(self.mc, self.dfcf, self.method)
             X_list.append(self.Xc)
-        if self.mc.include_parameters and not self.dfp.empty:
+        if include_parameters_as_variables and self.mc.include_parameters and not self.dfp.empty:
             self.Xp = get_X_P(self.dfp)
             X_list.append(self.Xp)
 

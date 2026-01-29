@@ -345,17 +345,22 @@ class MonteCarloParameterManager(ParameterManager, Iterator):
     def recalculate(self, iterations: int = 10) -> np.ndarray:
         assert iterations > 0, "Must have a positive amount of iterations"
         if iterations == 1:
-            return self.next()
+            return np.array([self.next()])
         # Construct indices, prepare sized array and sample parameter
-        # uncertainty distributions `interations` times.
+        # uncertainty distributions `iterations` times.
         all_data = np.empty((iterations, len(self.indices)), dtype=Indices.array_dtype)
         random_bounded_values = self.mc_generator.generate(iterations)
+
+        # Build keys list for converting array values to dict
+        keys = [(p.group, p.name) for p in self.parameters]
 
         # Now, repeatedly replace parameter amounts with sampled data and
         # recalculate. Every processed row is added to the sized array.
         for i in range(iterations):
             values = random_bounded_values.take(i, axis=1)
-            self.parameters.update(values)
+            # Convert array values to dict for update()
+            values_dict = {key: value for key, value in zip(keys, values)}
+            self.parameters.update(values_dict)
             data = self.calculate()
             all_data[i] = self.indices.mock_params(data)
 
@@ -387,3 +392,85 @@ class MonteCarloParameterManager(ParameterManager, Iterator):
             if param is None:
                 continue
             data[name]["values"].append(param.amount)
+
+    def sample_with_scenario_baseline(
+        self, scenario_values: dict[str, float], seed: Optional[int] = None
+    ) -> dict[tuple[str, str], float]:
+        """Sample parameter uncertainties using scenario values as the baseline.
+
+        For parameters with uncertainty: shifts the distribution to center on
+        the scenario value. For parameters without uncertainty: uses the
+        scenario value directly.
+
+        Parameters
+        ----------
+        scenario_values : dict[str, float]
+            Dictionary mapping parameter names to their scenario values.
+        seed : Optional[int]
+            Random seed for reproducibility.
+
+        Returns
+        -------
+        dict[tuple[str, str], float]
+            Dictionary mapping (group, name) tuples to sampled values.
+        """
+        modified_dicts = []
+        param_keys = []
+
+        for param in self.parameters:
+            param_keys.append((param.group, param.name))
+            unc_dict = dict(param.data)
+
+            baseline = scenario_values.get(param.name, param.amount)
+            unc_type = unc_dict.get("uncertainty type", 0)
+
+            if unc_type == 0 or unc_type is None:
+                unc_dict["uncertainty type"] = 0
+                unc_dict["loc"] = baseline
+            else:
+                original_loc = unc_dict.get("loc", param.amount)
+                shift = baseline - original_loc
+                unc_dict["loc"] = baseline
+                if "minimum" in unc_dict:
+                    unc_dict["minimum"] = unc_dict["minimum"] + shift
+                if "maximum" in unc_dict:
+                    unc_dict["maximum"] = unc_dict["maximum"] + shift
+
+            modified_dicts.append(unc_dict)
+
+        uncertainties = UncertaintyBase.from_dicts(*modified_dicts)
+        generator = MCRandomNumberGenerator(uncertainties, seed=seed)
+        values = generator.next()
+
+        return {key: value for key, value in zip(param_keys, values)}
+
+    def get_original_values(self) -> dict[str, float]:
+        """Returns dict mapping parameter names to their current amounts.
+
+        Returns
+        -------
+        dict[str, float]
+            Dictionary mapping parameter names to their amounts.
+        """
+        return {param.name: param.amount for param in self.parameters}
+
+    def restore_values(self, original_values: dict[str, float]) -> None:
+        """Restores parameters to original values.
+
+        Uses the to_peewee_model() method to get the database model and
+        updates the amount field.
+
+        Parameters
+        ----------
+        original_values : dict[str, float]
+            Dictionary mapping parameter names to their original amounts.
+        """
+        import bw2data as bd
+
+        for param in self.parameters:
+            if param.name in original_values:
+                peewee_model = param.to_peewee_model()
+                peewee_model.amount = original_values[param.name]
+                peewee_model.save()
+
+        bd.parameters.recalculate()

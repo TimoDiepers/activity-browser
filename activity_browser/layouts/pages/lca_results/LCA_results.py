@@ -1718,7 +1718,6 @@ class MonteCarloTab(NewAnalysisTab):
         self.include_cf.setEnabled(False)
         self.include_parameters = QtWidgets.QCheckBox("Parameters", self)
         self.include_parameters.setChecked(False)
-        self.include_parameters.setEnabled(False)
         grid.addWidget(self.include_tech, 0, 0)
         grid.addWidget(self.include_bio, 0, 1)
         grid.addWidget(self.include_cf, 1, 0)
@@ -2103,6 +2102,17 @@ class GSATab(NewAnalysisTab):
         )
         self.checkbox_export_data_automatically.setChecked(False)
 
+        # include parameters as independent variables
+        self.checkbox_include_parameters = QtWidgets.QCheckBox(
+            "Include parameters as independent variables"
+        )
+        self.checkbox_include_parameters.setChecked(True)
+        self.checkbox_include_parameters.setToolTip(
+            "When checked, parameters appear as separate variables in GSA results. "
+            "When unchecked, parameter effects are only captured through their exchanges."
+        )
+        self.checkbox_include_parameters.setEnabled(False)  # Enable when MC has parameters
+
         # # exclude Pedigree
         # self.checkbox_pedigree = QCheckBox('Include Pedigree uncertainties')
         # self.checkbox_pedigree.setChecked(True)
@@ -2113,6 +2123,7 @@ class GSATab(NewAnalysisTab):
         self.hlayout_row2.addWidget(self.label_cutoff_biosphere)
         self.hlayout_row2.addWidget(self.cutoff_biosphere)
         self.hlayout_row2.addWidget(self.checkbox_export_data_automatically)
+        self.hlayout_row2.addWidget(self.checkbox_include_parameters)
         # self.hlayout_row2.addWidget(self.checkbox_pedigree)
         self.hlayout_row2.addStretch(1)
 
@@ -2147,6 +2158,7 @@ class GSATab(NewAnalysisTab):
         self.button_run.setEnabled(True)
         self.widget_settings.show()
         self.label_monte_carlo_first.hide()
+        self.checkbox_include_parameters.setEnabled(self.parent.mc.include_parameters)
 
     def calculate_gsa(self):
         act_number = self.combobox_fu.currentIndex()
@@ -2162,6 +2174,7 @@ class GSATab(NewAnalysisTab):
                 method_number=method_number,
                 cutoff_technosphere=cutoff_technosphere,
                 cutoff_biosphere=cutoff_biosphere,
+                include_parameters_as_variables=self.checkbox_include_parameters.isChecked(),
             )
             # self.update_mc()
         except Exception as e:
