@@ -218,11 +218,10 @@ class MonteCarloLCA(object):
     def _create_parameter_datapackage(self, iterations: int) -> bp.Datapackage:
         """Presample parameter values and create a datapackage with exchange amounts.
 
-        This approach is more efficient than modifying the database on each
-        iteration because:
-        1. All parameter sampling happens upfront (one batch of DB writes)
-        2. Exchange amounts are collected and stored in a datapackage
-        3. During MC iterations, values come from array iteration (no DB writes)
+        This approach uses in-memory formula evaluation for efficiency:
+        1. All parameter samples are generated upfront in one batch
+        2. Exchange formulas are evaluated in-memory using Interpreter (no DB writes)
+        3. Results are stored in a datapackage for use during MC iterations
 
         Args:
             iterations: Number of MC iterations to presample
@@ -230,15 +229,11 @@ class MonteCarloLCA(object):
         Returns:
             Datapackage with presampled exchange amounts as arrays
         """
-        from bw2data.parameters import ParameterizedExchange
-        from bw2data.backends import ExchangeDataset
-
-        # Check if there are any parameterized exchanges
-        param_exchanges = list(ParameterizedExchange.select())
-        if not param_exchanges:
+        # Check if there are any parameterized exchanges via the param_manager indices
+        if not self.param_manager.indices:
             return bp.create_datapackage(sequential=True)
 
-        # First, build a temporary LCA to get the correct matrix index mappings
+        # Build a temporary LCA to get the correct matrix index mappings
         # This handles functional databases where process exchanges map to products
         temp_lca = self.construct_lca(
             demands=self.func_units_multilca,
@@ -249,45 +244,22 @@ class MonteCarloLCA(object):
         )
         temp_lca.lci()
 
-        # Save original parameter values for restoration
-        original_values = self.param_manager.get_original_values()
+        # Build index mapping once (before iteration loop)
+        # Maps each exchange index to (row_id, col_id, is_biosphere, flow_type)
+        index_info = []
+        for idx in self.param_manager.indices:
+            input_act = bd.get_activity(idx.input)
+            output_act = bd.get_activity(idx.output)
+            is_biosphere = idx.flow_type == "biosphere"
 
-        # Build lookup for exchange info using the LCA's index mappings
-        # We need to find (row_id, col_id) that matches what's in the database datapackage
-        exchange_info = {}
-        for pe in param_exchanges:
-            exc_doc = ExchangeDataset.get_by_id(pe.exchange)
-            input_key = (exc_doc.input_database, exc_doc.input_code)
-            output_key = (exc_doc.output_database, exc_doc.output_code)
+            row_id = input_act.id
+            col_id = output_act.id
 
-            input_act = bd.get_activity(input_key)
-            is_biosphere = exc_doc.data.get("type", "") == "biosphere"
+            # Handle functional databases where process exchanges map to products
+            if col_id not in temp_lca.dicts.activity:
+                col_id = self._find_matrix_col_id(output_act, temp_lca.dicts.activity)
 
-            # Find the correct column ID by checking which activity ID is in the LCA dicts
-            # For functional databases, the output_act might be a process but the matrix
-            # uses the product ID
-            if is_biosphere:
-                # For biosphere: row is the biosphere flow, col is an activity
-                row_id = input_act.id
-                # Find col_id - it should be in activity_dict
-                output_act = bd.get_activity(output_key)
-                if output_act.id in temp_lca.dicts.activity:
-                    col_id = output_act.id
-                else:
-                    # Try to find the product of this process (functional database case)
-                    col_id = self._find_matrix_col_id(output_act, temp_lca.dicts.activity)
-                exchange_info[pe.exchange] = (row_id, col_id, True)
-            else:
-                # For technosphere: both row and col are activities
-                output_act = bd.get_activity(output_key)
-                row_id = input_act.id
-                col_id = output_act.id
-                if col_id not in temp_lca.dicts.activity:
-                    col_id = self._find_matrix_col_id(output_act, temp_lca.dicts.activity)
-                exchange_info[pe.exchange] = (row_id, col_id, False)
-
-        # Collect presampled amounts: {exchange_id: [amounts for each iteration]}
-        exchange_samples: dict[int, list] = {pe.exchange: [] for pe in param_exchanges}
+            index_info.append((row_id, col_id, is_biosphere, idx.flow_type))
 
         # Initialize parameter_data for GSA - store sampled values for each parameter
         # Use composite key (group:name) to avoid collisions between parameters
@@ -305,69 +277,83 @@ class MonteCarloLCA(object):
                 "maximum": param.data.get("maximum"),
             }
 
-        try:
-            for iteration in range(iterations):
-                # Sample parameter values
-                iter_seed = self.seed + iteration if self.seed else None
-                sampled_values = self.param_manager.sample_with_scenario_baseline({}, seed=iter_seed)
+        # OPTIMIZATION: Generate all parameter samples upfront in one batch
+        # For parameters without uncertainty (type 0), mc_generator returns nan,
+        # so we need to replace those with the parameter's amount value
+        keys = [(p.group, p.name) for p in self.param_manager.parameters]
 
-                # Store sampled values for GSA
-                for param in self.param_manager.parameters:
-                    key = (param.group, param.name)
-                    if key in sampled_values:
-                        param_key = f"{param.group}:{param.name}"
-                        self.parameter_data[param_key]["values"].append(sampled_values[key])
+        # Generate samples - shape: (num_params, iterations)
+        random_values = self.param_manager.mc_generator.generate(iterations)
 
-                # Update parameters in database
-                for param in self.param_manager.parameters:
-                    key = (param.group, param.name)
-                    if key in sampled_values:
-                        db_param = param.to_peewee_model()
-                        db_param.amount = sampled_values[key]
-                        db_param.save()
+        # Replace nan values (from parameters without uncertainty) with their amount
+        for i, param in enumerate(self.param_manager.parameters):
+            unc_type = param.data.get("uncertainty type", 0)
+            if unc_type == 0 or unc_type is None:
+                # No uncertainty - use the parameter's amount for all iterations
+                random_values[i] = param.amount
 
-                # Recalculate all parameterized exchanges
-                bd.parameters.recalculate()
 
-                # Read the updated exchange amounts
-                for pe in param_exchanges:
-                    exc_doc = ExchangeDataset.get_by_id(pe.exchange)
-                    amount = exc_doc.data.get("amount", 0.0)
-                    exchange_samples[pe.exchange].append(amount)
+        # Store sampled parameter values for GSA (directly from the batch)
+        for i, param in enumerate(self.param_manager.parameters):
+            param_key = f"{param.group}:{param.name}"
+            self.parameter_data[param_key]["values"] = random_values[i].tolist()
 
-        finally:
-            # Restore original parameter values
-            self.param_manager.restore_values(original_values)
+        # Collect exchange amounts using in-memory formula evaluation
+        # No database writes - just Interpreter-based calculation
+        exchange_amounts = []
+        for iteration in range(iterations):
+            # Get sampled values for this iteration
+            values = random_values.take(iteration, axis=1)
+            values_dict = {key: val for key, val in zip(keys, values)}
+
+            # Update parameters in-memory (not database!)
+            self.param_manager.parameters.update(values_dict)
+
+            # Calculate exchange amounts using Interpreter (no DB writes)
+            amounts = self.param_manager.calculate()
+            exchange_amounts.append(amounts)
 
         # Build datapackage with presampled arrays
         dp = bp.create_datapackage(sequential=True)
 
-        # Separate into technosphere and biosphere
+        # Separate into technosphere and biosphere based on index_info
+        # Also track flip status for technosphere exchanges
         tech_indices = []
         tech_data = []
+        tech_flip = []
         bio_indices = []
         bio_data = []
 
-        for exc_id, amounts in exchange_samples.items():
-            row_id, col_id, is_biosphere = exchange_info[exc_id]
+        # Get negative edge types for determining flip
+        negative_edge_types = bd.configuration.labels.technosphere_negative_edge_types
+
+        for i, (row_id, col_id, is_biosphere, flow_type) in enumerate(index_info):
             if col_id is None:
                 # Skip exchanges we couldn't map
-                log.warning(f"Could not find matrix column for exchange {exc_id}, skipping")
+                log.warning(f"Could not find matrix column for exchange at index {i}, skipping")
                 continue
+
+            # Collect amounts for this exchange across all iterations
+            amounts = [exchange_amounts[iteration][i] for iteration in range(iterations)]
+
             if is_biosphere:
                 bio_indices.append((row_id, col_id))
                 bio_data.append(amounts)
             else:
                 tech_indices.append((row_id, col_id))
                 tech_data.append(amounts)
+                # Flip sign for negative edge types (technosphere consumption)
+                tech_flip.append(flow_type in negative_edge_types)
 
         if tech_indices:
             indices_array = np.array(tech_indices, dtype=[("row", "<i8"), ("col", "<i8")])
             data_array = np.array(tech_data, dtype=np.float32)
+            flip_array = np.array(tech_flip, dtype=bool)
             dp.add_persistent_array(
                 matrix="technosphere_matrix",
                 data_array=data_array,
                 indices_array=indices_array,
+                flip_array=flip_array,
                 name="parameter_technosphere",
             )
 
