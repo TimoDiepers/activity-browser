@@ -30,17 +30,18 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: Scientific/Engineering :: Visualization",
 ]
-requires-python = ">=3.10, <3.13"
+requires-python = ">=3.11, <3.13"
 dependencies = [
     "arrow",
     "bw2analyzer>=0.11.5",
     "bw2calc>=2.0",
-    "bw2data>=4.1, <4.5.2",
+    "bw2data>=4.1, <4.7",
     "bw2parameters>=1.1",
     "bw2io>=0.9.3",
     "bw_graph_tools>=0.5",
     "bw_processing>=1.0",
     "bw_simapro_csv >=0.2.6",
+    "bw_timex>=1.0.0,<2",
     "ecoinvent_interface",
     "matrix_utils>=0.5",
     "bw-functional==0b94",
@@ -56,6 +57,7 @@ dependencies = [
     "qtpy",
     "salib>=1.4",
     "seaborn",
+    "scikit-umfpack>=0.4.2",
 ]
 
 

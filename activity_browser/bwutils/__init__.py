@@ -19,3 +19,4 @@ from .uncertainty import (CFUncertaintyInterface, ExchangeUncertaintyInterface,
                           ParameterUncertaintyInterface,
                           get_uncertainty_interface)
 from .utils import Parameter
+from .timexlca import TimexLCAConfig, TimexSession

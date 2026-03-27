@@ -88,11 +88,12 @@ class DatabasesPane(widgets.ABAbstractPane):
                     "records": bwutils.commontasks.count_database_records(name),
                     "read_only": bd.databases[name].get("read_only", True),
                     "default_allocation": bd.databases[name].get("default_allocation", "unspecified"),
-                    "backend": bd.databases[name].get("backend")
+                    "backend": bd.databases[name].get("backend"),
+                    "timex_date": bd.databases[name].get("timex_date", ""),
                 }
             )
 
-        cols = ["read_only", "name", "records", "depends", "default_allocation", "modified", "backend"]
+        cols = ["read_only", "name", "records", "depends", "default_allocation", "modified", "timex_date", "backend"]
 
         return pd.DataFrame(data, columns=cols)
 
@@ -136,6 +137,9 @@ class DatabasesView(widgets.ABTreeView):
             lambda m, p: m.add(actions.DatabaseProcess, p.selected_databases[0] if p.selected_databases else None,
                                enable=len(p.selected_databases) == 1),
             lambda m: m.addSeparator(),
+            lambda m, p: m.add(actions.DatabaseSetDate,
+                               p.selected_databases[0] if p.selected_databases else None,
+                               enable=len(p.selected_databases) == 1),
             lambda m, p: m.add(actions.DatabaseSetReadonly, p.selected_databases[0] if p.selected_databases else None,
                                not m.selected_readonly,
                                enable=len(p.selected_databases) == 1,

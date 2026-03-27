@@ -6,6 +6,7 @@ from activity_browser.ui import widgets, icons
 from .scenario_section import ScenarioSection
 from .functional_unit_section import FunctionalUnitSection
 from .impact_category_section import ImpactCategorySection
+from .timex_section import TimexSection
 
 
 class CalculationSetupPage(QtWidgets.QWidget):
@@ -17,7 +18,7 @@ class CalculationSetupPage(QtWidgets.QWidget):
         self.calculation_setup_name = cs_name
 
         self.type_dropdown = QtWidgets.QComboBox()
-        self.type_dropdown.addItems(["Standard", "Scenario"])
+        self.type_dropdown.addItems(["Standard", "Scenario", "Time-explicit"])
 
         self.run_button = QtWidgets.QPushButton("Run", self)
         self.run_button.setIcon(icons.qicons.forward)
@@ -27,6 +28,8 @@ class CalculationSetupPage(QtWidgets.QWidget):
         self.impact_category_section = ImpactCategorySection(cs_name, self)
         self.scenario_section = ScenarioSection(self)
         self.scenario_section.hide()
+        self.timex_section = TimexSection(self)
+        self.timex_section.hide()
 
         # Build the layout of the widget
         self.build_layout()
@@ -58,6 +61,7 @@ class CalculationSetupPage(QtWidgets.QWidget):
         # Add scenario label and view to the layout
 
         layout.addWidget(self.scenario_section)
+        layout.addWidget(self.timex_section)
 
         # Set the layout for the widget
         self.setLayout(layout)
@@ -72,12 +76,20 @@ class CalculationSetupPage(QtWidgets.QWidget):
     def sync(self) -> None:
         self.functional_unit_section.sync()
         self.impact_category_section.sync()
+        if self.type_dropdown.currentText() == "Time-explicit":
+            self.timex_section.sync()
 
     def type_switch(self, calculation_type: str):
         if calculation_type == "Standard":
             self.scenario_section.hide()
+            self.timex_section.hide()
         elif calculation_type == "Scenario":
             self.scenario_section.show()
+            self.timex_section.hide()
+        elif calculation_type == "Time-explicit":
+            self.scenario_section.hide()
+            self.timex_section.show()
+            self.timex_section.sync()
         else:
             raise ValueError(f"Unknown calculation type: {calculation_type}")
 
@@ -87,4 +99,14 @@ class CalculationSetupPage(QtWidgets.QWidget):
         elif self.type_dropdown.currentText() == "Scenario":
             scenario_data = self.scenario_section.scenario_dataframe()
             actions.CSCalculate.run(self.calculation_setup_name, scenario_data)
+        elif self.type_dropdown.currentText() == "Time-explicit":
+            error = self.timex_section.validate()
+            if error:
+                from activity_browser import application
+                QtWidgets.QMessageBox.warning(
+                    application.main_window, "Time-explicit Configuration Error", error
+                )
+                return
+            timex_config = self.timex_section.get_config()
+            actions.CSTimexCalculate.run(self.calculation_setup_name, timex_config)
 

@@ -14,6 +14,21 @@ from activity_browser.ui import widgets, icons, delegates
 
 log = getLogger(__name__)
 
+
+def _td_summary(exchange) -> str:
+    """Return a short summary string for an exchange's temporal distribution."""
+    td = exchange.get("temporal_distribution")
+    if td is not None:
+        try:
+            n = len(td.date) if hasattr(td, "date") else 0
+            return f"TD: {n} steps"
+        except Exception:
+            return "TD: set"
+    if exchange.get("temporal_evolution_factors") or exchange.get("temporal_evolution_amounts"):
+        return "TE: set"
+    return ""
+
+
 EXCHANGE_MAP = {
     "natural resource": "biosphere", "emission": "biosphere", "inventory indicator": "biosphere",
     "economic": "biosphere", "social": "biosphere", "product": "technosphere",
@@ -161,6 +176,7 @@ class ExchangesTab(QtWidgets.QWidget):
             )
 
         # Add allocation and activity type information
+        df["temporal_distribution"] = [_td_summary(exc) for exc in exchanges]
         df["_allocate_by"] = self.activity.get("allocation")
         df["_activity_type"] = self.activity.get("type")
         df["_exchange"] = exchanges
@@ -179,7 +195,7 @@ class ExchangesTab(QtWidgets.QWidget):
         cols += ["substitute_name", "substitution_factor"] if "substitute_name" in df.columns else []
         cols += ["allocation_factor"] if not database_is_legacy(self.activity.get("database")) else []
         cols += [col for col in df.columns if col.startswith("property")]
-        cols += ["formula", "comment", "uncertainty"]
+        cols += ["formula", "comment", "uncertainty", "temporal_distribution"]
         cols += [col for col in df.columns if col.startswith("_")]
 
         return df[cols]
@@ -313,6 +329,7 @@ class ExchangesView(widgets.ABTreeView):
         "formula": delegates.NewFormulaDelegate,
         "comment": delegates.StringDelegate,
         "uncertainty": delegates.UncertaintyDelegate,
+        "temporal_distribution": delegates.TemporalDistributionDelegate,
     }
 
     class HeaderMenu(widgets.ABMenu):
@@ -525,7 +542,7 @@ class ExchangesItem(widgets.ABDataItem):
             return flags
 
         # Allow editing for specific keys: "amount", "formula", and "uncertainty".
-        if key in ["amount", "formula", "uncertainty", "comment"]:
+        if key in ["amount", "formula", "uncertainty", "temporal_distribution", "comment"]:
             return flags | Qt.ItemFlag.ItemIsEditable
 
         # Allow editing for "unit", "name", and "substitution_factor" if the exchange is functional.

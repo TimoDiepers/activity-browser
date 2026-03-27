@@ -26,6 +26,7 @@ from .calculation_setup.cs_delete_impact_category import CSDeleteImpactCategory
 from .calculation_setup.cs_delete_functional_unit import CSDeleteFunctionalUnit
 from .calculation_setup.cs_calculate import CSCalculate
 from .calculation_setup.cs_open import CSOpen
+from .calculation_setup.cs_timex_calculate import CSTimexCalculate
 
 from .database.database_open import DatabaseOpen
 from .database.database_export_excel import DatabaseExportExcel
@@ -41,6 +42,7 @@ from .database.database_import_from_ecoinvent import DatabaseImportFromEcoinvent
 from .database.database_importer_excel import DatabaseImporterExcel
 from .database.database_importer_bw2package import DatabaseImporterBW2Package
 from .database.database_set_readonly import DatabaseSetReadonly
+from .database.database_set_date import DatabaseSetDate
 
 from .exchange.exchange_copy_sdf import ExchangeCopySDF
 
@@ -52,6 +54,8 @@ from .exchange.exchange_uncertainty_modify import ExchangeUncertaintyModify
 from .exchange.exchange_uncertainty_remove import ExchangeUncertaintyRemove
 from .exchange.exchange_copy_sdf import ExchangeCopySDF
 from .exchange.exchange_sdf_to_clipboard import ExchangeSDFToClipboard
+from .exchange.exchange_temporal_distribution_modify import ExchangeTemporalDistributionModify
+from .exchange.exchange_temporal_distribution_remove import ExchangeTemporalDistributionRemove
 
 from .method.method_duplicate import MethodDuplicate
 from .method.method_delete import MethodDelete

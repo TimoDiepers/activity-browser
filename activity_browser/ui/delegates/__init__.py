@@ -14,6 +14,7 @@ from .viewonly import (ViewOnlyDelegate, ViewOnlyFloatDelegate,
 from .new_formula import NewFormulaDelegate
 from .date_time import DateTimeDelegate
 from .property import PropertyDelegate
+from .temporal_distribution import TemporalDistributionDelegate
 from .amount import AmountDelegate, AbsoluteAmountDelegate
 
 __all__ = [
@@ -35,4 +36,5 @@ __all__ = [
     "NewFormulaDelegate",
     "DateTimeDelegate",
     "PropertyDelegate",
+    "TemporalDistributionDelegate",
 ]

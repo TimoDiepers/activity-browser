@@ -36,6 +36,7 @@ class DatabaseSignals(QObject):
     written: SignalInstance = Signal(object)
     reset: SignalInstance = Signal(object)
     deleted: SignalInstance = Signal(str)
+    date_changed: SignalInstance = Signal(str)  # Database timex date changed | name of database
 
 
 class ProjectSignals(QObject):
@@ -48,6 +49,12 @@ class MetaSignals(QObject):
     databases_changed: SignalInstance = Signal(object, object)
     methods_changed: SignalInstance = Signal(object, object)
     calculation_setups_changed: SignalInstance = Signal(object, object)
+
+
+class TimexSignals(QObject):
+    calculation_started: SignalInstance = Signal()  # TimEx calculation started
+    calculation_finished: SignalInstance = Signal(object)  # TimEx calculation finished | results wrapper
+    calculation_failed: SignalInstance = Signal(str)  # TimEx calculation failed | error message
 
 
 class ABSignals(QObject):
@@ -63,6 +70,7 @@ class ABSignals(QObject):
     project = ProjectSignals()
     meta = MetaSignals()
     parameter = ParameterSignals()
+    timex = TimexSignals()
 
     import_project = Signal()  # Import a project
     export_project = Signal()  # Export the current project
